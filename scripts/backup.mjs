@@ -346,7 +346,11 @@ export async function main(options = {}) {
     return 0;
   } catch (error) {
     const code = error instanceof BackupError ? error.code : 'BACKUP_FAILED';
-    process.stderr.write(`Backup failed: ${code}\n`);
+    const message = `Backup failed: ${code}`;
+    process.stderr.write(`${message}\n`);
+    if ((options.env ?? process.env).GITHUB_ACTIONS === 'true') {
+      process.stdout.write(`::error title=Neon database export::${message}\n`);
+    }
     return 1;
   }
 }

@@ -278,11 +278,13 @@ test('a symlinked output directory is rejected and its target is preserved', asy
 
 test('CLI emits only a fixed failure code when a secret URL is invalid', () => {
   const executable = fileURLToPath(new URL('./backup.mjs', import.meta.url));
-  const child = spawnSync(process.execPath, [executable], { encoding: 'utf8',
-    env: { ...process.env, NEON_BACKUP_DATABASE_URL: uri + '#secret-fragment' } });
-  assert.equal(child.status, 1);
-  assert.equal(child.stdout, '');
-  assert.equal(child.stderr, 'Backup failed: DATABASE_URL_INVALID\n');
-  assert.equal(child.stderr.includes(password), false);
-  assert.equal(child.stderr.includes(uri), false);
+  for (const githubActions of ['false', 'true']) {
+    const child = spawnSync(process.execPath, [executable], { encoding: 'utf8',
+      env: { ...process.env, GITHUB_ACTIONS: githubActions,
+        NEON_BACKUP_DATABASE_URL: uri + '#secret-fragment' } });
+    assert.equal(child.status, 1);
+    assert.equal(child.stdout, githubActions === 'true'
+      ? '::error title=Neon database export::Backup failed: DATABASE_URL_INVALID\n' : '');
+    assert.equal(child.stderr, 'Backup failed: DATABASE_URL_INVALID\n');
+  }
 });
