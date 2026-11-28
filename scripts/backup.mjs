@@ -11,6 +11,8 @@ export const ARCHIVE_FILE = 'deluxe-travel-live.backup';
 export const CHECKSUM_FILE = 'SHA256SUMS';
 export const MANIFEST_FILE = 'manifest.json';
 export const OUTPUT_DIRECTORY = 'neon-backup-output';
+const RUNNER_CA_BUNDLE = '/etc/ssl/certs/ca-certificates.crt';
+const CONTAINER_CA_BUNDLE = '/run/neon-backup-ca.crt';
 export const REQUIRED_TABLES = Object.freeze([
   'admin_credentials', 'admin_mfa', 'app_sessions', 'auth_attempts', 'bookings',
   'hotel_catalog', 'hotel_partners', 'inventory_items', 'password_reset_tokens',
@@ -20,7 +22,8 @@ export const REQUIRED_TABLES = Object.freeze([
 const ERROR_CODES = new Set([
   'CONFIG_MISSING', 'DATABASE_URL_INVALID', 'TARGET_MISMATCH', 'TLS_OPTIONS_INVALID',
   'TEMP_CONTEXT_INVALID', 'OUTPUT_EXISTS', 'IMAGE_INVALID', 'PERMISSIONS_INVALID',
-  'DOCKER_FAILED', 'CLIENT_VERSION_MISMATCH', 'DUMP_FAILED', 'ARCHIVE_INVALID',
+  'DOCKER_FAILED', 'CLIENT_VERSION_MISMATCH', 'DUMP_FAILED', 'DUMP_AUTH_FAILED',
+  'DUMP_TLS_FAILED', 'DUMP_CONNECTION_FAILED', 'DUMP_PERMISSION_DENIED', 'ARCHIVE_INVALID',
   'ARCHIVE_TOO_LARGE', 'RESTORE_LIST_FAILED', 'ARCHIVE_CONTENTS_INVALID',
   'FILE_OPERATION_FAILED', 'CLEANUP_FAILED', 'BACKUP_FAILED',
 ]);
@@ -101,7 +104,7 @@ export function pgpassLine(config) {
 export function connectionEnvironment(config) {
   return {
     PGHOST: config.host, PGPORT: config.port, PGDATABASE: config.database,
-    PGUSER: config.username, PGSSLMODE: 'verify-full', PGSSLROOTCERT: 'system',
+    PGUSER: config.username, PGSSLMODE: 'verify-full', PGSSLROOTCERT: CONTAINER_CA_BUNDLE,
     PGCHANNELBINDING: 'require', PGCONNECT_TIMEOUT: '30', PGPASSFILE: '/run/secrets/pgpass',
   };
 }
@@ -113,13 +116,23 @@ function childEnvironment(env) {
     .map((key) => [key, env[key]]));
 }
 
-/** No shell, inherited secrets, stderr forwarding, or unbounded output. */
-export function execute(command, args, { env, capture = false, timeoutMs = 1200000 } = {}) {
+function dumpFailureCode(diagnostics) {
+  if (/certificate verify failed|certificate verification failed|root certificate|certificate.*does not match|channel binding|ssl error|tls error/iu.test(diagnostics)) return 'DUMP_TLS_FAILED';
+  if (/password authentication failed|no password supplied|authentication failed|role .* does not exist/iu.test(diagnostics)) return 'DUMP_AUTH_FAILED';
+  if (/permission denied|read-only file system/iu.test(diagnostics)) return 'DUMP_PERMISSION_DENIED';
+  if (/could not translate host|connection refused|timeout expired|connection timed out|network is unreachable|connection reset/iu.test(diagnostics)) return 'DUMP_CONNECTION_FAILED';
+  return 'DUMP_FAILED';
+}
+
+/** No shell, inherited secrets, raw diagnostics, or unbounded output. */
+export function execute(command, args, { env, capture = false, diagnoseDump = false, timeoutMs = 1200000 } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     let finished = false;
     let outputBytes = 0;
     const output = [];
+    const diagnostics = [];
+    let diagnosticBytes = 0;
     let timer;
     const finish = (error, result) => {
       if (finished) return;
@@ -130,7 +143,7 @@ export function execute(command, args, { env, capture = false, timeoutMs = 12000
     };
     try {
       child = spawn(command, args, { env, shell: false, windowsHide: true,
-        stdio: ['ignore', 'pipe', 'ignore'] });
+        stdio: ['ignore', 'pipe', diagnoseDump ? 'pipe' : 'ignore'] });
       child.stdout.on('data', (chunk) => {
         if (!capture) return;
         outputBytes += chunk.length;
@@ -140,9 +153,20 @@ export function execute(command, args, { env, capture = false, timeoutMs = 12000
         } else output.push(chunk);
       });
       child.stdout.on('error', () => { child.kill('SIGKILL'); finish(true); });
+      child.stderr?.on('data', (chunk) => {
+        const available = 16384 - diagnosticBytes;
+        if (available <= 0) return;
+        const part = chunk.subarray(0, available);
+        diagnostics.push(part);
+        diagnosticBytes += part.length;
+      });
+      child.stderr?.on('error', () => { child.kill('SIGKILL'); finish(true); });
       child.on('error', () => finish(true));
       child.on('close', (code) => finish(false, {
         code, stdout: capture ? Buffer.concat(output).toString('utf8') : '',
+        ...(diagnoseDump && code !== 0 ? {
+          failureCode: dumpFailureCode(Buffer.concat(diagnostics).toString('utf8')),
+        } : {}),
       }));
       timer = setTimeout(() => { child.kill('SIGKILL'); finish(true); }, timeoutMs);
       timer.unref();
@@ -169,6 +193,9 @@ export function dockerArguments({ image, platform, uid, gid, outputPath,
   if (pgpassPath) args.push('--mount',
     `type=bind,src=${pgpassPath},dst=/run/secrets/pgpass,readonly`);
   if (connection) {
+    // The official image can remove its CA package after build setup. Use the
+    // runner's trusted roots explicitly and keep PostgreSQL hostname validation.
+    args.push('--mount', `type=bind,src=${RUNNER_CA_BUNDLE},dst=${CONTAINER_CA_BUNDLE},readonly`);
     for (const [key, value] of Object.entries(connectionEnvironment(connection))) {
       args.push('--env', `${key}=${value}`);
     }
@@ -249,11 +276,15 @@ export async function runBackup({ env = process.env, runProcess = execute,
   let failure;
   let result;
   const invoke = async (args, code, options = {}) => {
+    let child;
     try {
-      const child = await runProcess('docker', args, { env: processEnv, ...options });
-      if (!child || child.code !== 0) fail(code);
-      return typeof child.stdout === 'string' ? child.stdout : '';
+      child = await runProcess('docker', args, { env: processEnv, ...options });
     } catch { fail(code); }
+    if (!child || child.code !== 0) {
+      const dumpCodes = ['DUMP_AUTH_FAILED', 'DUMP_TLS_FAILED', 'DUMP_CONNECTION_FAILED', 'DUMP_PERMISSION_DENIED'];
+      fail(options.diagnoseDump && dumpCodes.includes(child?.failureCode) ? child.failureCode : code);
+    }
+    return typeof child.stdout === 'string' ? child.stdout : '';
   };
   try {
     try {
@@ -284,7 +315,7 @@ export async function runBackup({ env = process.env, runProcess = execute,
     }
     await invoke([...dockerArguments({ ...identity, outputPath: privateOutput, pgpassPath,
       connection: config, network: 'bridge' }), 'pg_dump', '--no-password', '--format=custom',
-    '--compress=gzip:9', `--file=/backup/${ARCHIVE_FILE}`], 'DUMP_FAILED');
+    '--compress=gzip:9', `--file=/backup/${ARCHIVE_FILE}`], 'DUMP_FAILED', { diagnoseDump: true });
     const archivePath = path.join(privateOutput, ARCHIVE_FILE);
     let archiveStat;
     try { archiveStat = await lstat(archivePath); } catch { fail('ARCHIVE_INVALID'); }

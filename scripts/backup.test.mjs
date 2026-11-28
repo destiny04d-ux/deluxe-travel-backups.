@@ -85,7 +85,7 @@ test('URL credentials are decoded privately and TLS is strengthened independentl
   assert.equal(config.username, username);
   assert.deepEqual(connectionEnvironment(config), {
     PGHOST: EXPECTED_HOST, PGPORT: '5432', PGDATABASE: EXPECTED_DATABASE, PGUSER: username,
-    PGSSLMODE: 'verify-full', PGSSLROOTCERT: 'system', PGCHANNELBINDING: 'require',
+    PGSSLMODE: 'verify-full', PGSSLROOTCERT: '/run/neon-backup-ca.crt', PGCHANNELBINDING: 'require',
     PGCONNECT_TIMEOUT: '30', PGPASSFILE: '/run/secrets/pgpass',
   });
   assert.equal(escapePgpass('a:b\\c'), 'a\\:b\\\\c');
@@ -144,6 +144,7 @@ test('Linux containers use host identity, a read-only root, and no shell or pass
   assert.ok(args.includes('--read-only'));
   assert.ok(args.includes('HOME=/tmp'));
   assert.ok(args.includes('type=bind,src=/private/pgpass,dst=/run/secrets/pgpass,readonly'));
+  assert.ok(args.includes('type=bind,src=/etc/ssl/certs/ca-certificates.crt,dst=/run/neon-backup-ca.crt,readonly'));
   assert.equal(args.some((value) => value.includes(password) || value.includes(uri)), false);
   assert.throws(() => dockerArguments({ image: 'postgres:18-bookworm', platform: 'linux' }), hasCode('TEMP_CONTEXT_INVALID'));
 });
@@ -154,6 +155,17 @@ test('process driver discards diagnostics and replaces process errors with a fix
     { code: 0, stdout: '' });
   assert.deepEqual(await execute(process.execPath, ['-e', script], { env: {}, capture: true }),
     { code: 0, stdout: 'private-output' });
+  for (const [diagnostic, failureCode] of [
+    ['SSL error: certificate verify failed', 'DUMP_TLS_FAILED'],
+    ['FATAL: password authentication failed', 'DUMP_AUTH_FAILED'],
+    ['connection timed out', 'DUMP_CONNECTION_FAILED'],
+    ['Permission denied', 'DUMP_PERMISSION_DENIED'],
+    ['unexpected error', 'DUMP_FAILED'],
+  ]) {
+    const failure = `process.stderr.write(${JSON.stringify(`${diagnostic} private text`)}); process.exitCode = 1;`;
+    assert.deepEqual(await execute(process.execPath, ['-e', failure], { env: {}, diagnoseDump: true }),
+      { code: 1, stdout: '', failureCode });
+  }
   await assert.rejects(execute('nonexistent-deluxe-backup-program', [], { env: {} }), hasCode('DOCKER_FAILED'));
 });
 

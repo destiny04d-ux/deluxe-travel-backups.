@@ -38,7 +38,7 @@ Credentials are supplied only to the export step. The script uses a temporary pr
 
 The runner uses the official `postgres:18-bookworm` image. This major version matches the current Neon PostgreSQL 18 database. The image tag receives upstream patch updates; unlike the pinned GitHub Actions, the container tag is not an immutable digest pin.
 
-Before connecting, the script checks the expected database and direct Neon hostname. TLS uses certificate verification and the container's system trust store. After the dump, it checks the custom archive, required table definitions and data entries, file size, and checksum.
+Before connecting, the script checks the expected database and direct Neon hostname. It mounts the Linux runner's trusted certificate bundle into the PostgreSQL client container. TLS verifies the certificate and hostname. After the dump, the script checks the custom archive, required table definitions and data entries, file size, and checksum. GitHub displays a fixed error code when the export fails, without printing the underlying PostgreSQL diagnostics.
 
 The following step restores into a new, isolated PostgreSQL 18 container with no published port or external network. The original Neon database is not a restore destination. Ownership and privilege mappings are omitted for this test. The temporary test database is discarded afterward.
 
