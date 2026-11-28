@@ -2,9 +2,6 @@ name: Daily Neon backup
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/neon-backup.yml']
   schedule:
     - cron: '17 1 * * *' # About 02:17 in Africa/Lagos; GitHub can delay scheduled jobs.
 
@@ -17,8 +14,6 @@ concurrency:
 
 jobs:
   backup:
-    # Temporary verification run while troubleshooting the first live backup.
-    if: github.event_name != 'push' || github.event.head_commit.message == 'Provide trusted certificates for Neon exports'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
